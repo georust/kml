@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix polygons with multiple holes being written with a single `innerBoundaryIs`, from [@Jetttyy777](https://github.com/Jetttyy777)
+
 ## [v0.15.0](https://github.com/georust/kml/releases/tag/v0.15.0)
 
 - Chore(deps): Update zip to v9 to address [RUSTSEC-2026-0367](https://rustsec.org/advisories/RUSTSEC-2026-0367) from [@Johnabell](https://github.com/Johnabell)
