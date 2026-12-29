@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add the default KML namespace when writing a `KmlDocument` without an explicit KML namespace declaration.
+
 ## [v0.15.0](https://github.com/georust/kml/releases/tag/v0.15.0)
 
 - Chore(deps): Update zip to v9 to address [RUSTSEC-2026-0367](https://rustsec.org/advisories/RUSTSEC-2026-0367) from [@Johnabell](https://github.com/Johnabell)

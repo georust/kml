@@ -70,7 +70,19 @@ where
 
     fn write_kml(&mut self, k: &Kml<T>) -> Result<(), Error> {
         match k {
-            Kml::KmlDocument(d) => self.write_container("kml", &d.attrs, &d.elements)?,
+            Kml::KmlDocument(d) => {
+                if d.attrs.contains_key("xmlns") || d.attrs.contains_key("xmlns:kml") {
+                    self.write_container("kml", &d.attrs, &d.elements)?;
+                } else {
+                    let mut attrs = d.attrs.clone();
+                    // KML 2.3 retains the KML 2.2 namespace.
+                    attrs.insert(
+                        "xmlns".to_string(),
+                        "http://www.opengis.net/kml/2.2".to_string(),
+                    );
+                    self.write_container("kml", &attrs, &d.elements)?;
+                }
+            }
             Kml::Scale(s) => self.write_scale(s)?,
             Kml::Orientation(o) => self.write_orientation(o)?,
             Kml::Point(p) => self.write_point(p)?,
@@ -764,6 +776,50 @@ where
 mod tests {
     use super::*;
     use crate::types;
+
+    #[test]
+    fn test_write_document_default_namespace() {
+        let document = Kml::KmlDocument(types::KmlDocument {
+            elements: vec![Kml::Point(Point::new(1., 2., None))],
+            ..Default::default()
+        });
+        let xml = document.to_string();
+        assert!(xml.starts_with("<kml xmlns=\"http://www.opengis.net/kml/2.2\">"));
+        let reparsed: Kml = xml.parse().unwrap();
+        let Kml::KmlDocument(reparsed) = reparsed else {
+            panic!("expected a KML document");
+        };
+        assert_eq!(reparsed.version, types::KmlVersion::V22);
+        let Kml::KmlDocument(original) = document else {
+            unreachable!();
+        };
+        assert_eq!(reparsed.elements, original.elements);
+        assert!(original.attrs.is_empty());
+    }
+
+    #[test]
+    fn test_write_document_preserves_explicit_namespaces() {
+        for name in ["xmlns", "xmlns:kml"] {
+            let document: Kml = Kml::KmlDocument(types::KmlDocument {
+                attrs: HashMap::from([
+                    (
+                        name.to_string(),
+                        "http://earth.google.com/kml/2.2".to_string(),
+                    ),
+                    (
+                        "xmlns:atom".to_string(),
+                        "http://www.w3.org/2005/Atom".to_string(),
+                    ),
+                ]),
+                ..Default::default()
+            });
+            let xml = document.to_string();
+            assert!(xml.contains(&format!("{name}=\"http://earth.google.com/kml/2.2\"")));
+            assert!(xml.contains("xmlns:atom=\"http://www.w3.org/2005/Atom\""));
+            assert!(!xml.contains("http://www.opengis.net/kml/2.2"));
+            assert_eq!(xml.matches("xmlns").count(), 2);
+        }
+    }
 
     #[test]
     fn test_write_point() {
