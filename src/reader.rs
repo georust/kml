@@ -11,20 +11,22 @@ use std::str::FromStr;
 use num_traits::{Float, One, Zero};
 use quick_xml::events::attributes::Attributes;
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::{Namespace, ResolveResult};
+use quick_xml::NsReader;
 
 use crate::errors::Error;
 use crate::types::geom_props::GeomProps;
 use crate::types::{
     self, coords_from_str, Alias, BalloonStyle, ColorMode, Coord, CoordType, Data, Element, Folder,
     Geometry, Icon, IconStyle, Kml, KmlDocument, KmlVersion, LabelStyle, LineString, LineStyle,
-    LinearRing, Link, LinkTypeIcon, ListStyle, Location, MultiGeometry, Orientation, Pair,
+    LinearRing, Link, LinkTypeIcon, ListStyle, Location, Model, MultiGeometry, Orientation, Pair,
     Placemark, Point, PolyStyle, Polygon, RefreshMode, ResourceMap, Scale, SchemaData,
     SimpleArrayData, SimpleData, Style, StyleMap, Units, Vec2, ViewRefreshMode,
 };
 
 /// Main struct for reading KML documents
 pub struct KmlReader<B: BufRead, T: CoordType + FromStr + Default = f64> {
-    reader: quick_xml::Reader<B>,
+    reader: NsReader<B>,
     buf: Vec<u8>,
     _version: KmlVersion, // TODO: How to incorporate this so it can be set before parsing?
     _phantom: PhantomData<T>,
@@ -45,7 +47,7 @@ where
     /// let kml_point: Kml<f64> = KmlReader::from_string(point_str).read().unwrap();
     /// ```
     pub fn from_string(s: &str) -> KmlReader<&[u8], T> {
-        KmlReader::<&[u8], T>::from_xml_reader(quick_xml::Reader::<&[u8]>::from_str(s))
+        KmlReader::<&[u8], T>::from_xml_reader(NsReader::<&[u8]>::from_str(s))
     }
 }
 
@@ -70,7 +72,7 @@ where
     /// ```
     pub fn from_path<P: AsRef<Path>>(path: P) -> Result<KmlReader<BufReader<File>, T>, Error> {
         Ok(KmlReader::<BufReader<File>, T>::from_xml_reader(
-            quick_xml::Reader::from_file(path)?,
+            NsReader::from_file(path)?,
         ))
     }
 }
@@ -81,10 +83,10 @@ where
 {
     /// Read from any generic reader type
     pub fn from_reader(r: B) -> KmlReader<B, T> {
-        KmlReader::<B, T>::from_xml_reader(quick_xml::Reader::from_reader(r))
+        KmlReader::<B, T>::from_xml_reader(NsReader::from_reader(r))
     }
 
-    fn from_xml_reader(mut reader: quick_xml::Reader<B>) -> KmlReader<B, T> {
+    fn from_xml_reader(mut reader: NsReader<B>) -> KmlReader<B, T> {
         let config = reader.config_mut();
         config.trim_text(false);
         KmlReader {
@@ -106,7 +108,7 @@ where
     /// let kml_point: Kml<f64> = KmlReader::from_string(point_str).read().unwrap();
     /// ```
     pub fn read(&mut self) -> Result<Kml<T>, Error> {
-        let mut result = self.read_elements()?;
+        let mut result = self.read_elements(false, None, None)?;
         // Converts multiple items at the same level to KmlDocument
         match result.len().cmp(&1) {
             Ordering::Greater => Ok(Kml::KmlDocument(KmlDocument {
@@ -118,76 +120,133 @@ where
         }
     }
 
-    /// Reads the next event, transparently skipping over `Event::Text` events
-    /// that consist entirely of whitespace (e.g. pretty-printing indentation
-    /// between sibling tags). This replicates the effect that quick-xml's
-    /// `trim_text` used to have, but does so per logical event rather than
-    /// per fragment, so it doesn't clobber significant internal whitespace in
-    /// text that has been split around `Event::GeneralRef` entities. This
-    /// should be used by any loop that only expects `Start`/`End`/`Comment`
-    /// events and treats stray text as a sign to stop; loops that need to
-    /// capture text content (`read_element`, `read_str`) should keep calling
-    /// `self.reader.read_event_into` directly so they see every fragment.
+    /// Skip XML whitespace between tags, regardless of how it was encoded.
+    /// Text-bearing readers use the raw event stream so these characters are
+    /// retained in scalar values and mixed content.
     fn next_event(&mut self) -> Result<Event<'static>, Error> {
         loop {
             self.buf.clear();
             let e = self.reader.read_event_into(&mut self.buf)?.into_owned();
-            if let Event::Text(ref t) = e {
-                let is_whitespace = t.decode().map(|s| s.trim().is_empty()).unwrap_or(false);
-                if is_whitespace {
-                    continue;
-                }
+            let whitespace = match &e {
+                Event::Text(t) => t.iter().copied().all(quick_xml::utils::is_whitespace),
+                Event::CData(t) => t.iter().copied().all(quick_xml::utils::is_whitespace),
+                Event::GeneralRef(r) => matches!(
+                    r.resolve_char_ref()
+                        .map_err(|err| Error::InvalidXmlEvent(err.to_string()))?,
+                    Some(' ' | '\t' | '\r' | '\n')
+                ),
+                _ => false,
+            };
+            if whitespace {
+                continue;
             }
             return Ok(e);
         }
     }
 
-    fn read_elements(&mut self) -> Result<Vec<Kml<T>>, Error> {
+    fn preserve_space(attrs: &HashMap<String, String>, inherited: bool) -> bool {
+        match attrs.get("xml:space").map(String::as_str) {
+            Some("preserve") => true,
+            Some("default") => false,
+            _ => inherited,
+        }
+    }
+
+    fn read_elements(
+        &mut self,
+        inherited_space: bool,
+        parent_namespace: Option<&'static str>,
+        mut folder: Option<&mut Folder<T>>,
+    ) -> Result<Vec<Kml<T>>, Error> {
         let mut elements: Vec<Kml<T>> = Vec::new();
         loop {
             let mut e = self.next_event()?;
             match e {
+                Event::Empty(e)
+                    if e.local_name().as_ref() == b"Model"
+                        && self.is_kml_element(&e, parent_namespace) =>
+                {
+                    return Err(Error::InvalidGeometry(
+                        "Model requires Location and Link".into(),
+                    ));
+                }
+                Event::Empty(e) if !self.is_kml_element(&e, parent_namespace) => {
+                    elements.push(Kml::Element(self.read_extension(
+                        &e,
+                        true,
+                        parent_namespace,
+                        inherited_space,
+                    )?));
+                }
+                Event::Start(ref e) if !self.is_kml_element(e, parent_namespace) => {
+                    elements.push(Kml::Element(self.read_extension(
+                        e,
+                        false,
+                        parent_namespace,
+                        inherited_space,
+                    )?));
+                }
                 Event::Start(ref mut e) => {
-                    let attrs = Self::read_attrs(e.attributes());
+                    let attrs = self.typed_attrs(e, parent_namespace)?;
+                    let namespace = self.kml_namespace(e);
+                    let preserve_space = Self::preserve_space(&attrs, inherited_space);
                     match e.local_name().as_ref() {
-                        b"kml" => elements.push(Kml::KmlDocument(self.read_kml_document(attrs)?)),
-                        b"Scale" => elements.push(Kml::Scale(self.read_scale(attrs)?)),
-                        b"Orientation" => {
-                            elements.push(Kml::Orientation(self.read_orientation(attrs)?))
-                        }
+                        b"kml" => elements.push(Kml::KmlDocument(self.read_kml_document(
+                            attrs,
+                            preserve_space,
+                            namespace,
+                        )?)),
+                        b"Scale" => elements.push(Kml::Scale(self.read_scale(attrs, namespace)?)),
+                        b"Orientation" => elements
+                            .push(Kml::Orientation(self.read_orientation(attrs, namespace)?)),
                         b"Point" => elements.push(Kml::Point(self.read_point(attrs)?)),
-                        b"Location" => elements.push(Kml::Location(self.read_location(attrs)?)),
+                        b"Location" => {
+                            elements.push(Kml::Location(self.read_location(attrs, namespace)?))
+                        }
                         b"LineString" => {
                             elements.push(Kml::LineString(self.read_line_string(attrs)?))
                         }
                         b"LinearRing" => {
                             elements.push(Kml::LinearRing(self.read_linear_ring(attrs)?))
                         }
-                        b"Polygon" => elements.push(Kml::Polygon(self.read_polygon(attrs)?)),
-                        b"MultiGeometry" => {
-                            elements.push(Kml::MultiGeometry(self.read_multi_geometry(attrs)?))
+                        b"Polygon" => {
+                            elements.push(Kml::Polygon(self.read_polygon(attrs, namespace)?))
                         }
-                        b"Placemark" => elements.push(Kml::Placemark(self.read_placemark(attrs)?)),
+                        b"Model" => elements.push(Kml::Model(self.read_model(e, attrs)?)),
+                        b"MultiGeometry" => elements.push(Kml::MultiGeometry(
+                            self.read_multi_geometry(attrs, namespace)?,
+                        )),
+                        b"Placemark" => elements.push(Kml::Placemark(self.read_placemark(
+                            attrs,
+                            namespace,
+                            preserve_space,
+                        )?)),
                         b"Document" => elements.push(Kml::Document {
                             attrs,
-                            elements: self.read_elements()?,
+                            elements: self.read_elements(preserve_space, namespace, None)?,
                         }),
-                        b"Folder" => elements.push(Kml::Folder(self.read_folder(attrs)?)),
-                        b"Style" => elements.push(Kml::Style(self.read_style(attrs)?)),
+                        b"Folder" => elements.push(Kml::Folder(self.read_folder(
+                            attrs,
+                            preserve_space,
+                            namespace,
+                        )?)),
+                        b"Style" => elements.push(Kml::Style(self.read_style(attrs, namespace)?)),
                         b"StyleMap" => elements.push(Kml::StyleMap(self.read_style_map(attrs)?)),
                         b"Pair" => elements.push(Kml::Pair(self.read_pair(attrs)?)),
                         b"BalloonStyle" => {
                             elements.push(Kml::BalloonStyle(self.read_balloon_style(attrs)?))
                         }
                         b"IconStyle" => elements.push(Kml::IconStyle(self.read_icon_style(attrs)?)),
-                        b"Link" => elements.push(Kml::Link(self.read_link(attrs)?)),
+                        b"Link" => elements.push(Kml::Link(
+                            self.with_expanded_empty(|r| r.read_link(attrs, namespace))?,
+                        )),
                         b"Icon" => {
                             elements.push(Kml::LinkTypeIcon(self.read_link_type_icon(attrs)?))
                         }
-                        b"ResourceMap" => {
-                            elements.push(Kml::ResourceMap(self.read_resource_map(attrs)?))
-                        }
-                        b"Alias" => elements.push(Kml::Alias(self.read_alias(attrs)?)),
+                        b"ResourceMap" => elements.push(Kml::ResourceMap(
+                            self.with_expanded_empty(|r| r.read_resource_map(attrs, namespace))?,
+                        )),
+                        b"Alias" => elements.push(Kml::Alias(self.read_alias(attrs, namespace)?)),
                         b"Data" => elements.push(Kml::Data(self.read_data(attrs)?)),
                         b"SchemaData" => {
                             elements.push(Kml::SchemaData(self.read_schema_data(attrs)?))
@@ -205,8 +264,16 @@ where
                         b"PolyStyle" => elements.push(Kml::PolyStyle(self.read_poly_style(attrs)?)),
                         b"ListStyle" => elements.push(Kml::ListStyle(self.read_list_style(attrs)?)),
                         _ => {
-                            let start = e.to_owned();
-                            elements.push(Kml::Element(self.read_element(&start, attrs)?));
+                            let element =
+                                self.read_extension(e, false, parent_namespace, inherited_space)?;
+                            // Only KML children reach this branch. Match metadata here,
+                            // while foreign elements with the same local name are distinct.
+                            match (folder.as_deref_mut(), e.local_name().as_ref()) {
+                                (Some(f), b"name") => f.name = element.content,
+                                (Some(f), b"description") => f.description = element.content,
+                                (Some(f), b"styleUrl") => f.style_url = element.content,
+                                _ => elements.push(Kml::Element(element)),
+                            }
                         }
                     };
                 }
@@ -220,7 +287,7 @@ where
                 | Event::Text(_)
                 | Event::GeneralRef(_) => {}
                 Event::Eof => break,
-                Event::Comment(_) => {}
+                Event::Comment(_) | Event::PI(_) => {}
                 x => return Err(Error::InvalidInput(format!("{x:?}"))),
             };
         }
@@ -231,6 +298,8 @@ where
     fn read_kml_document(
         &mut self,
         attrs: HashMap<String, String>,
+        preserve_space: bool,
+        namespace: Option<&'static str>,
     ) -> Result<KmlDocument<T>, Error> {
         let version = match attrs.get("xmlns").or_else(|| attrs.get("xmlns:kml")) {
             Some(xmlns) => KmlVersion::from_str(xmlns).unwrap_or_default(),
@@ -239,31 +308,129 @@ where
         Ok(KmlDocument {
             version,
             attrs,
-            elements: self.read_elements()?,
+            elements: self.read_elements(preserve_space, namespace, None)?,
         })
     }
 
-    fn read_scale(&mut self, attrs: HashMap<String, String>) -> Result<Scale<T>, Error> {
+    // quick-xml resolves namespaces to the raw attribute bytes, including
+    // character references. Compare and emit their decoded values.
+    fn namespace_uri(ns: Namespace<'_>) -> Result<std::borrow::Cow<'_, str>, Error> {
+        let uri = str::from_utf8(ns.into_inner())
+            .map_err(|err| Error::InvalidXmlEvent(err.to_string()))?;
+        quick_xml::escape::unescape(uri).map_err(|err| Error::InvalidXmlEvent(err.to_string()))
+    }
+
+    fn kml_namespace(&self, e: &BytesStart<'_>) -> Option<&'static str> {
+        const URIS: &[&str] = &[
+            "http://www.opengis.net/kml/2.2",
+            "http://www.opengis.net/kml/2.3",
+            "http://earth.google.com/kml/2.2",
+            "http://earth.google.com/kml/2.1",
+            "http://earth.google.com/kml/2.0",
+        ];
+        let ResolveResult::Bound(ns) = self.reader.resolver().resolve_element(e.name()).0 else {
+            return None;
+        };
+        let uri = Self::namespace_uri(ns).ok()?;
+        URIS.iter().copied().find(|&candidate| candidate == uri)
+    }
+
+    fn is_kml_element(&self, e: &BytesStart<'_>, parent_namespace: Option<&str>) -> bool {
+        // A supported URI may start a document or fragment. Once a parent
+        // binds a namespace, even another KML version is an extension.
+        if let Some(uri) = self.kml_namespace(e) {
+            parent_namespace.is_none() || parent_namespace == Some(uri)
+        } else {
+            parent_namespace.is_none()
+                && matches!(
+                    self.reader.resolver().resolve_element(e.name()).0,
+                    ResolveResult::Unbound
+                )
+        }
+    }
+
+    fn typed_attrs(
+        &self,
+        e: &BytesStart<'_>,
+        parent_namespace: Option<&str>,
+    ) -> Result<HashMap<String, String>, Error> {
+        let mut attrs = Self::read_attrs(e.attributes())?;
+        // Typed tags are written without prefixes. Bind the KML namespace
+        // where it starts (including inside an unbound fragment) or where
+        // a local default declaration would otherwise override it.
+        if let Some(ns) = self.kml_namespace(e) {
+            if parent_namespace != Some(ns) || attrs.contains_key("xmlns") {
+                attrs.insert("xmlns".into(), ns.into());
+            }
+        }
+        Ok(attrs)
+    }
+
+    // Preserve the source default binding at the boundary of an opaque
+    // subtree. Even a prefixed wrapper can contain unprefixed descendants.
+    fn read_extension(
+        &mut self,
+        e: &BytesStart<'_>,
+        empty: bool,
+        parent_namespace: Option<&'static str>,
+        preserve_space: bool,
+    ) -> Result<Element, Error> {
+        let mut element = Self::empty_extension(e)?;
+        if let Some(parent) = parent_namespace.filter(|_| !element.attrs.contains_key("xmlns")) {
+            let default = match self.reader.resolver().resolve_prefix(None, true) {
+                ResolveResult::Bound(ns) => Self::namespace_uri(ns)?,
+                _ => "".into(),
+            };
+            if default != parent {
+                element.attrs.insert("xmlns".into(), default.into_owned());
+            }
+        }
+        if empty {
+            Ok(element)
+        } else {
+            self.read_element(e, element, preserve_space)
+        }
+    }
+
+    fn skip_element(&mut self, e: &BytesStart<'_>) -> Result<(), Error> {
+        self.reader.read_to_end_into(e.name(), &mut self.buf)?;
+        Ok(())
+    }
+
+    // Model components can contain extension subtrees. Consume each one as a
+    // unit so its descendants cannot be mistaken for the parent's own fields.
+    fn next_model_child(
+        &mut self,
+        parent: &str,
+        namespace: Option<&str>,
+    ) -> Result<Option<BytesStart<'static>>, Error> {
+        loop {
+            match self.next_event()? {
+                Event::Start(e) if self.is_kml_element(&e, namespace) => return Ok(Some(e)),
+                Event::Start(e) => self.skip_element(&e)?,
+                Event::End(e) if e.local_name().as_ref() == parent.as_bytes() => return Ok(None),
+                Event::Comment(_) | Event::PI(_) | Event::Empty(_) => {}
+                Event::Eof => return Err(Error::InvalidXmlEvent(format!("Unclosed {parent}"))),
+                e => return Err(Error::InvalidXmlEvent(format!("{e:?}"))),
+            }
+        }
+    }
+
+    fn read_scale(
+        &mut self,
+        attrs: HashMap<String, String>,
+        namespace: Option<&str>,
+    ) -> Result<Scale<T>, Error> {
         let mut x = One::one();
         let mut y = One::one();
         let mut z = One::one();
 
-        loop {
-            let mut e = self.next_event()?;
-            match e {
-                Event::Start(ref mut e) => match e.local_name().as_ref() {
-                    b"x" => x = self.read_float()?,
-                    b"y" => y = self.read_float()?,
-                    b"z" => z = self.read_float()?,
-                    _ => {}
-                },
-                Event::End(ref mut e) => {
-                    if e.local_name().as_ref() == b"Scale" {
-                        break;
-                    }
-                }
-                Event::Comment(_) => {}
-                _ => break,
+        while let Some(e) = self.next_model_child("Scale", namespace)? {
+            match e.local_name().as_ref() {
+                b"x" => x = self.read_float_or(One::one())?,
+                b"y" => y = self.read_float_or(One::one())?,
+                b"z" => z = self.read_float_or(One::one())?,
+                _ => self.skip_element(&e)?,
             }
         }
         Ok(Scale { x, y, z, attrs })
@@ -272,27 +439,18 @@ where
     fn read_orientation(
         &mut self,
         attrs: HashMap<String, String>,
+        namespace: Option<&str>,
     ) -> Result<Orientation<T>, Error> {
         let mut roll = Zero::zero();
         let mut tilt = Zero::zero();
         let mut heading = Zero::zero();
 
-        loop {
-            let mut e = self.next_event()?;
-            match e {
-                Event::Start(ref mut e) => match e.local_name().as_ref() {
-                    b"roll" => roll = self.read_float()?,
-                    b"tilt" => tilt = self.read_float()?,
-                    b"heading" => heading = self.read_float()?,
-                    _ => {}
-                },
-                Event::End(ref mut e) => {
-                    if e.local_name().as_ref() == b"Orientation" {
-                        break;
-                    }
-                }
-                Event::Comment(_) => {}
-                _ => break,
+        while let Some(e) = self.next_model_child("Orientation", namespace)? {
+            match e.local_name().as_ref() {
+                b"roll" => roll = self.read_float_or(Zero::zero())?,
+                b"tilt" => tilt = self.read_float_or(Zero::zero())?,
+                b"heading" => heading = self.read_float_or(Zero::zero())?,
+                _ => self.skip_element(&e)?,
             }
         }
         Ok(Orientation {
@@ -318,27 +476,21 @@ where
         })
     }
 
-    fn read_location(&mut self, attrs: HashMap<String, String>) -> Result<Location<T>, Error> {
+    fn read_location(
+        &mut self,
+        attrs: HashMap<String, String>,
+        namespace: Option<&str>,
+    ) -> Result<Location<T>, Error> {
         let mut longitude = Zero::zero();
         let mut latitude = Zero::zero();
         let mut altitude = Zero::zero();
 
-        loop {
-            let mut e = self.next_event()?;
-            match e {
-                Event::Start(ref mut e) => match e.local_name().as_ref() {
-                    b"longitude" => longitude = self.read_float()?,
-                    b"latitude" => latitude = self.read_float()?,
-                    b"altitude" => altitude = self.read_float()?,
-                    _ => {}
-                },
-                Event::End(ref mut e) => {
-                    if e.local_name().as_ref() == b"Location" {
-                        break;
-                    }
-                }
-                Event::Comment(_) => {}
-                _ => break,
+        while let Some(e) = self.next_model_child("Location", namespace)? {
+            match e.local_name().as_ref() {
+                b"longitude" => longitude = self.read_float_or(Zero::zero())?,
+                b"latitude" => latitude = self.read_float_or(Zero::zero())?,
+                b"altitude" => altitude = self.read_float_or(Zero::zero())?,
+                _ => self.skip_element(&e)?,
             }
         }
         Ok(Location {
@@ -371,7 +523,11 @@ where
         })
     }
 
-    fn read_polygon(&mut self, attrs: HashMap<String, String>) -> Result<Polygon<T>, Error> {
+    fn read_polygon(
+        &mut self,
+        attrs: HashMap<String, String>,
+        namespace: Option<&str>,
+    ) -> Result<Polygon<T>, Error> {
         let mut outer: LinearRing<T> = LinearRing::default();
         let mut inner: Vec<LinearRing<T>> = Vec::new();
         let mut altitude_mode = types::AltitudeMode::default();
@@ -383,7 +539,9 @@ where
             match e {
                 Event::Start(ref mut e) => match e.local_name().as_ref() {
                     b"outerBoundaryIs" => {
-                        let mut outer_ring = self.read_boundary(b"outerBoundaryIs")?;
+                        // Boundary wrappers are written without attributes, so both
+                        // rings inherit the output default namespace from Polygon.
+                        let mut outer_ring = self.read_boundary(b"outerBoundaryIs", namespace)?;
                         if outer_ring.is_empty() {
                             return Err(Error::InvalidGeometry(
                                 "Polygon must have an outer boundary".to_string(),
@@ -392,7 +550,7 @@ where
                         outer = outer_ring.remove(0);
                     }
                     b"innerBoundaryIs" => {
-                        inner.append(&mut self.read_boundary(b"innerBoundaryIs")?);
+                        inner.append(&mut self.read_boundary(b"innerBoundaryIs", namespace)?);
                     }
                     b"altitudeMode" => {
                         altitude_mode = types::AltitudeMode::from_str(&self.read_str()?)?
@@ -420,16 +578,92 @@ where
         })
     }
 
+    fn read_model(
+        &mut self,
+        start: &BytesStart<'_>,
+        attrs: HashMap<String, String>,
+    ) -> Result<Model<T>, Error> {
+        let namespace = self.kml_namespace(start);
+        self.with_expanded_empty(|r| r.read_model_contents(attrs, namespace))
+    }
+
+    // Treat self-closing children like start/end pairs for Model and its
+    // standalone components, restoring the surrounding reader even on error.
+    fn with_expanded_empty<R>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let expand_empty = self.reader.config().expand_empty_elements;
+        self.reader.config_mut().expand_empty_elements = true;
+        let result = read(self);
+        self.reader.config_mut().expand_empty_elements = expand_empty;
+        result
+    }
+
+    fn read_model_contents(
+        &mut self,
+        attrs: HashMap<String, String>,
+        namespace: Option<&str>,
+    ) -> Result<Model<T>, Error> {
+        let mut altitude_mode = types::AltitudeMode::default();
+        let mut sea_floor_altitude_mode = None;
+        let mut location = None;
+        let mut orientation = None;
+        let mut scale = None;
+        let mut link = None;
+        let mut resource_map = None;
+
+        while let Some(e) = self.next_model_child("Model", namespace)? {
+            let attrs = self.typed_attrs(&e, namespace)?;
+            match e.local_name().as_ref() {
+                b"altitudeMode" => altitude_mode = self.read_enum_or_default()?,
+                b"seaFloorAltitudeMode" => {
+                    sea_floor_altitude_mode = Some(self.read_str()?.trim().parse()?)
+                }
+                b"Location" => location = Some(self.read_location(attrs, self.kml_namespace(&e))?),
+                b"Orientation" => {
+                    orientation = Some(self.read_orientation(attrs, self.kml_namespace(&e))?)
+                }
+                b"Scale" => scale = Some(self.read_scale(attrs, self.kml_namespace(&e))?),
+                b"Link" => link = Some(self.read_link(attrs, self.kml_namespace(&e))?),
+                b"ResourceMap" => {
+                    resource_map = Some(self.read_resource_map(attrs, self.kml_namespace(&e))?)
+                }
+                _ => self.skip_element(&e)?,
+            }
+        }
+
+        Ok(Model {
+            altitude_mode,
+            sea_floor_altitude_mode,
+            location: location
+                .ok_or_else(|| Error::InvalidGeometry("Model requires Location".into()))?,
+            orientation,
+            scale,
+            link: link.ok_or_else(|| Error::InvalidGeometry("Model requires Link".into()))?,
+            resource_map,
+            attrs,
+        })
+    }
+
     fn read_multi_geometry(
         &mut self,
         attrs: HashMap<String, String>,
+        parent_namespace: Option<&'static str>,
     ) -> Result<MultiGeometry<T>, Error> {
         let mut geometries: Vec<Geometry<T>> = Vec::new();
         loop {
-            let mut e = self.next_event()?;
-            match e {
-                Event::Start(ref e) => {
-                    let attrs = Self::read_attrs(e.attributes());
+            match self.next_event()? {
+                Event::Empty(e)
+                    if e.local_name().as_ref() == b"Model"
+                        && self.is_kml_element(&e, parent_namespace) =>
+                {
+                    return Err(Error::InvalidGeometry(
+                        "Model requires Location and Link".into(),
+                    ));
+                }
+                Event::Start(e) if self.is_kml_element(&e, parent_namespace) => {
+                    let attrs = self.typed_attrs(&e, parent_namespace)?;
                     match e.local_name().as_ref() {
                         b"Point" => geometries.push(Geometry::Point(self.read_point(attrs)?)),
                         b"LineString" => {
@@ -438,25 +672,33 @@ where
                         b"LinearRing" => {
                             geometries.push(Geometry::LinearRing(self.read_linear_ring(attrs)?))
                         }
-                        b"Polygon" => geometries.push(Geometry::Polygon(self.read_polygon(attrs)?)),
-                        b"MultiGeometry" => geometries
-                            .push(Geometry::MultiGeometry(self.read_multi_geometry(attrs)?)),
-                        _ => {}
+                        b"Polygon" => geometries.push(Geometry::Polygon(
+                            self.read_polygon(attrs, self.kml_namespace(&e))?,
+                        )),
+                        b"Model" => {
+                            geometries.push(Geometry::Model(Box::new(self.read_model(&e, attrs)?)))
+                        }
+                        b"MultiGeometry" => geometries.push(Geometry::MultiGeometry(
+                            self.read_multi_geometry(attrs, self.kml_namespace(&e))?,
+                        )),
+                        _ => self.skip_element(&e)?,
                     }
                 }
-                Event::End(ref mut e) => {
-                    if e.local_name().as_ref() == b"MultiGeometry" {
-                        break;
-                    }
-                }
-                Event::Comment(_) => {}
-                _ => break,
+                Event::Start(e) => self.skip_element(&e)?,
+                Event::End(e) if e.local_name().as_ref() == b"MultiGeometry" => break,
+                Event::Empty(_) | Event::Comment(_) | Event::PI(_) => {}
+                e => return Err(Error::InvalidXmlEvent(format!("{e:?}"))),
             }
         }
         Ok(MultiGeometry { geometries, attrs })
     }
 
-    fn read_placemark(&mut self, attrs: HashMap<String, String>) -> Result<Placemark<T>, Error> {
+    fn read_placemark(
+        &mut self,
+        attrs: HashMap<String, String>,
+        parent_namespace: Option<&'static str>,
+        preserve_space: bool,
+    ) -> Result<Placemark<T>, Error> {
         let mut name: Option<String> = None;
         let mut description: Option<String> = None;
         let mut geometry: Option<Geometry<T>> = None;
@@ -466,8 +708,32 @@ where
         loop {
             let e = self.next_event()?;
             match e {
+                Event::Empty(e)
+                    if e.local_name().as_ref() == b"Model"
+                        && self.is_kml_element(&e, parent_namespace) =>
+                {
+                    return Err(Error::InvalidGeometry(
+                        "Model requires Location and Link".into(),
+                    ));
+                }
+                Event::Empty(e) if !self.is_kml_element(&e, parent_namespace) => {
+                    children.push(self.read_extension(
+                        &e,
+                        true,
+                        parent_namespace,
+                        preserve_space,
+                    )?);
+                }
+                Event::Start(ref e) if !self.is_kml_element(e, parent_namespace) => {
+                    children.push(self.read_extension(
+                        e,
+                        false,
+                        parent_namespace,
+                        preserve_space,
+                    )?);
+                }
                 Event::Start(ref e) => {
-                    let attrs = Self::read_attrs(e.attributes());
+                    let attrs = self.typed_attrs(e, parent_namespace)?;
                     match e.local_name().as_ref() {
                         b"name" => name = Some(self.read_str()?),
                         b"description" => description = Some(self.read_str()?),
@@ -479,21 +745,31 @@ where
                         b"LinearRing" => {
                             geometry = Some(Geometry::LinearRing(self.read_linear_ring(attrs)?))
                         }
-                        b"Polygon" => geometry = Some(Geometry::Polygon(self.read_polygon(attrs)?)),
+                        b"Polygon" => {
+                            geometry = Some(Geometry::Polygon(
+                                self.read_polygon(attrs, self.kml_namespace(e))?,
+                            ))
+                        }
+                        b"Model" => {
+                            geometry = Some(Geometry::Model(Box::new(self.read_model(e, attrs)?)))
+                        }
                         b"MultiGeometry" => {
-                            geometry =
-                                Some(Geometry::MultiGeometry(self.read_multi_geometry(attrs)?))
+                            geometry = Some(Geometry::MultiGeometry(
+                                self.read_multi_geometry(attrs, self.kml_namespace(e))?,
+                            ))
                         }
-                        _ => {
-                            let start = e.to_owned();
-                            let start_attrs = Self::read_attrs(start.attributes());
-                            children.push(self.read_element(&start, start_attrs)?);
-                        }
+                        _ => children.push(self.read_extension(
+                            e,
+                            false,
+                            parent_namespace,
+                            preserve_space,
+                        )?),
                     }
                 }
                 Event::End(ref e) if e.local_name().as_ref() == b"Placemark" => {
                     break;
                 }
+                Event::Eof => return Err(Error::InvalidXmlEvent("Unclosed Placemark".into())),
                 _ => {}
             }
         }
@@ -507,34 +783,25 @@ where
         })
     }
 
-    fn read_folder(&mut self, attrs: HashMap<String, String>) -> Result<Folder<T>, Error> {
-        let mut name = None;
-        let mut description = None;
-        let mut style_url = None;
-        let mut elements: Vec<Kml<T>> = Vec::new();
-
-        for element in self.read_elements()? {
-            match element {
-                Kml::Element(el) => match el.name.as_str() {
-                    "name" => name = el.content,
-                    "description" => description = el.content,
-                    "styleUrl" => style_url = el.content,
-                    _ => {}
-                },
-                el => elements.push(el),
-            }
-        }
-
-        Ok(Folder {
-            name,
-            description,
-            style_url,
+    fn read_folder(
+        &mut self,
+        attrs: HashMap<String, String>,
+        preserve_space: bool,
+        namespace: Option<&'static str>,
+    ) -> Result<Folder<T>, Error> {
+        let mut folder = Folder {
             attrs,
-            elements,
-        })
+            ..Default::default()
+        };
+        folder.elements = self.read_elements(preserve_space, namespace, Some(&mut folder))?;
+        Ok(folder)
     }
 
-    fn read_style(&mut self, mut attrs: HashMap<String, String>) -> Result<Style, Error> {
+    fn read_style(
+        &mut self,
+        mut attrs: HashMap<String, String>,
+        namespace: Option<&str>,
+    ) -> Result<Style, Error> {
         let mut style = Style {
             id: attrs.remove("id"),
             attrs,
@@ -544,7 +811,7 @@ where
             let mut e = self.next_event()?;
             match e {
                 Event::Start(ref mut e) => {
-                    let attrs = Self::read_attrs(e.attributes());
+                    let attrs = self.typed_attrs(e, namespace)?;
                     match e.local_name().as_ref() {
                         b"BalloonStyle" => style.balloon = Some(self.read_balloon_style(attrs)?),
                         b"IconStyle" => style.icon = Some(self.read_icon_style(attrs)?),
@@ -578,7 +845,7 @@ where
             match e {
                 Event::Start(ref mut e) => {
                     if e.local_name().as_ref() == b"Pair" {
-                        let pair_attrs = Self::read_attrs(e.attributes());
+                        let pair_attrs = Self::read_attrs(e.attributes())?;
                         style_map.pairs.push(self.read_pair(pair_attrs)?);
                     }
                 }
@@ -630,7 +897,7 @@ where
             let mut e = self.next_event()?;
             match e {
                 Event::Start(ref mut e) => {
-                    let attrs = Self::read_attrs(e.attributes());
+                    let attrs = Self::read_attrs(e.attributes())?;
                     match e.local_name().as_ref() {
                         b"scale" => icon_style.scale = self.read_float()?,
                         b"heading" => icon_style.heading = self.read_float()?,
@@ -738,96 +1005,77 @@ where
         Ok(icon)
     }
 
-    fn read_link(&mut self, attrs: HashMap<String, String>) -> Result<Link, Error> {
+    fn read_link(
+        &mut self,
+        attrs: HashMap<String, String>,
+        namespace: Option<&str>,
+    ) -> Result<Link, Error> {
         let mut link = Link {
             attrs,
             ..Default::default()
         };
-        loop {
-            let mut e = self.next_event()?;
-            match e {
-                Event::Start(ref mut e) => match e.local_name().as_ref() {
-                    b"href" => link.href = Some(self.read_str()?),
-                    b"refreshMode" => {
-                        link.refresh_mode = Some(RefreshMode::from_str(&self.read_str()?)?);
-                    }
-                    b"refreshInterval" => link.refresh_interval = self.read_float()?,
-                    b"viewRefreshMode" => {
-                        link.view_refresh_mode = Some(ViewRefreshMode::from_str(&self.read_str()?)?)
-                    }
-                    b"viewRefreshTime" => link.view_refresh_time = self.read_float()?,
-                    b"viewBoundScale" => link.view_bound_scale = self.read_float()?,
-                    b"viewFormat" => link.view_format = Some(self.read_str()?),
-                    b"httpQuery" => link.http_query = Some(self.read_str()?),
-                    _ => {}
-                },
-                Event::End(ref mut e) => {
-                    if e.local_name().as_ref() == b"Link" {
-                        break;
-                    }
+        while let Some(e) = self.next_model_child("Link", namespace)? {
+            match e.local_name().as_ref() {
+                b"href" => link.href = Some(self.read_str()?),
+                b"refreshMode" => link.refresh_mode = Some(self.read_enum_or_default()?),
+                b"refreshInterval" => {
+                    link.refresh_interval = self.read_float_or(link.refresh_interval)?
                 }
-                Event::Comment(_) => {}
-                _ => break,
+                b"viewRefreshMode" => link.view_refresh_mode = Some(self.read_enum_or_default()?),
+                b"viewRefreshTime" => {
+                    link.view_refresh_time = self.read_float_or(link.view_refresh_time)?
+                }
+                b"viewBoundScale" => {
+                    link.view_bound_scale = self.read_float_or(link.view_bound_scale)?
+                }
+                b"viewFormat" => link.view_format = Some(self.read_str()?),
+                b"httpQuery" => link.http_query = Some(self.read_str()?),
+                _ => self.skip_element(&e)?,
             }
         }
         Ok(link)
     }
 
-    fn read_resource_map(&mut self, attrs: HashMap<String, String>) -> Result<ResourceMap, Error> {
+    fn read_resource_map(
+        &mut self,
+        attrs: HashMap<String, String>,
+        namespace: Option<&str>,
+    ) -> Result<ResourceMap, Error> {
         let mut resource_map = ResourceMap {
             attrs,
             ..Default::default()
         };
 
-        let mut aliases = Vec::new();
-
-        loop {
-            let e = self.next_event()?;
-            match e {
-                Event::Start(e) => {
-                    if e.local_name().as_ref() == b"Alias" {
-                        let attrs = Self::read_attrs(e.attributes());
-                        if let Ok(alias) = self.read_alias(attrs) {
-                            aliases.push(alias);
-                        }
-                    }
+        while let Some(e) = self.next_model_child("ResourceMap", namespace)? {
+            match e.local_name().as_ref() {
+                b"Alias" => {
+                    let attrs = self.typed_attrs(&e, namespace)?;
+                    resource_map
+                        .aliases
+                        .push(self.read_alias(attrs, self.kml_namespace(&e))?);
                 }
-                Event::End(e) => {
-                    if e.local_name().as_ref() == b"ResourceMap" {
-                        break;
-                    }
-                }
-                Event::Comment(_) => {}
-                _ => break,
+                _ => self.skip_element(&e)?,
             }
         }
-
-        resource_map.aliases = aliases;
 
         Ok(resource_map)
     }
 
-    fn read_alias(&mut self, attrs: HashMap<String, String>) -> Result<Alias, Error> {
+    fn read_alias(
+        &mut self,
+        attrs: HashMap<String, String>,
+        namespace: Option<&str>,
+    ) -> Result<Alias, Error> {
         let mut alias = Alias {
             attrs,
             ..Default::default()
         };
 
-        loop {
-            let e = self.next_event()?;
-            match e {
-                Event::Start(e) => match e.local_name().as_ref() {
-                    b"targetHref" => alias.target_href = Some(self.read_str()?),
-                    b"sourceHref" => alias.source_href = Some(self.read_str()?),
-                    _ => {}
-                },
-                Event::End(e) => {
-                    if e.local_name().as_ref() == b"Alias" {
-                        break;
-                    }
-                }
-                Event::Comment(_) => {}
-                _ => break,
+        while let Some(e) = self.next_model_child("Alias", namespace)? {
+            match e.local_name().as_ref() {
+                b"targetHref" => alias.target_href = Some(self.read_str()?),
+                b"sourceHref" => alias.source_href = Some(self.read_str()?),
+                _ => self.skip_element(&e)?,
             }
         }
 
@@ -876,13 +1124,13 @@ where
             match e {
                 Event::Start(e) => match e.local_name().as_ref() {
                     b"SimpleData" => {
-                        let attrs = Self::read_attrs(e.attributes());
+                        let attrs = Self::read_attrs(e.attributes())?;
                         if let Ok(simple_data) = self.read_simple_data(attrs) {
                             schema_data.data.push(simple_data);
                         }
                     }
                     b"SimpleArrayData" => {
-                        let attrs = Self::read_attrs(e.attributes());
+                        let attrs = Self::read_attrs(e.attributes())?;
                         if let Ok(simple_array_data) = self.read_simple_array_data(attrs) {
                             schema_data.arrays.push(simple_array_data);
                         }
@@ -1113,63 +1361,85 @@ where
         Ok(poly_style)
     }
 
+    fn empty_extension(start: &BytesStart<'_>) -> Result<Element, Error> {
+        Ok(Element {
+            name: String::from_utf8_lossy(start.name().as_ref()).into_owned(),
+            attrs: Self::read_attrs(start.attributes())?,
+            ..Default::default()
+        })
+    }
+
     fn read_element(
         &mut self,
         start: &BytesStart,
-        attrs: HashMap<String, String>,
+        mut element: Element,
+        inherited_space: bool,
     ) -> Result<Element, Error> {
-        let mut element = Element::default();
-        let tag = start.local_name();
-        element.name = String::from_utf8_lossy(tag.into_inner()).to_string();
-        element.attrs = attrs;
+        let preserve_space = Self::preserve_space(&element.attrs, inherited_space);
+        let extended_data = element.name == "ExtendedData";
+        let mut explicit_text = false;
         loop {
-            let mut e = self.reader.read_event_into(&mut self.buf)?;
-            match e {
+            self.buf.clear();
+            match self.reader.read_event_into(&mut self.buf)? {
                 Event::Start(e) => {
-                    let start = e.to_owned();
-                    let start_attrs = Self::read_attrs(start.attributes());
+                    let start = e.into_owned();
+                    let child = Self::empty_extension(&start)?;
                     element
                         .children
-                        .push(self.read_element(&start, start_attrs)?);
+                        .push(self.read_element(&start, child, preserve_space)?);
                 }
-                Event::Text(ref mut e) => {
-                    let s = e
-                        .decode()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|_| e.escape_ascii().to_string());
-                    // Skip leading whitespace-only fragments (e.g. indentation
-                    // before the first real character), but once real content
-                    // has started, preserve whitespace verbatim -- it may be
-                    // significant internal whitespace that quick-xml split
-                    // around an Event::GeneralRef (entity reference).
-                    if element.content.is_some() || !s.trim().is_empty() {
-                        element.content.get_or_insert_with(String::new).push_str(&s);
+                Event::Empty(e) => {
+                    // Keep the existing treatment of empty ExtendedData fields.
+                    if !extended_data
+                        || e.name().prefix().is_some()
+                        || !e.attributes_raw().is_empty()
+                    {
+                        element.children.push(Self::empty_extension(&e)?);
                     }
                 }
-                Event::GeneralRef(ref e) => {
-                    let s = Self::decode_general_ref(e)?;
-                    element.content.get_or_insert_with(String::new).push_str(&s);
+                Event::Text(e) => {
+                    let text = e
+                        .xml10_content()
+                        .map_err(|err| Error::InvalidXmlEvent(err.to_string()))?;
+                    element.append_text(&text);
                 }
-                Event::End(ref mut e) => {
-                    if e.local_name() == tag {
-                        break;
-                    }
+                Event::CData(e) => {
+                    let text = e
+                        .xml10_content()
+                        .map_err(|err| Error::InvalidXmlEvent(err.to_string()))?;
+                    explicit_text |= !text.is_empty();
+                    element.append_text(&text);
                 }
-                Event::Comment(_) | Event::Empty(_) => {}
-                _ => break,
+                Event::GeneralRef(e) => {
+                    explicit_text = true;
+                    element.append_text(&Self::decode_general_ref(&e)?);
+                }
+                Event::End(e) if e.name() == start.name() => break,
+                Event::Comment(_) | Event::PI(_) => {}
+                e => return Err(Error::InvalidXmlEvent(format!("{e:?}"))),
             }
+        }
+        // Only literal whitespace can be formatting. References and CDATA
+        // mark character data even when the decoded text looks like indentation.
+        if !preserve_space && !explicit_text && element.has_only_indentation() {
+            element.content = None;
+            element.children.retain(|c| !c.is_text());
         }
         Ok(element)
     }
 
-    fn read_boundary(&mut self, end_tag: &[u8]) -> Result<Vec<LinearRing<T>>, Error> {
+    fn read_boundary(
+        &mut self,
+        end_tag: &[u8],
+        namespace: Option<&str>,
+    ) -> Result<Vec<LinearRing<T>>, Error> {
         let mut boundary: Vec<LinearRing<T>> = Vec::new();
         loop {
             let mut e = self.next_event()?;
             match e {
                 Event::Start(ref mut e) => {
-                    let attrs = Self::read_attrs(e.attributes());
                     if e.local_name().as_ref() == b"LinearRing" {
+                        let attrs = self.typed_attrs(e, namespace)?;
                         boundary.push(self.read_linear_ring(attrs)?);
                     }
                 }
@@ -1220,6 +1490,21 @@ where
         })
     }
 
+    fn read_float_or<F: Float + FromStr>(&mut self, default: F) -> Result<F, Error> {
+        let text = self.read_str()?;
+        match text.trim() {
+            "" => Ok(default),
+            value => value.parse().map_err(|_| Error::NumParse(text)),
+        }
+    }
+
+    fn read_enum_or_default<E: FromStr<Err = Error> + Default>(&mut self) -> Result<E, Error> {
+        match self.read_str()?.trim() {
+            "" => Ok(E::default()),
+            value => value.parse(),
+        }
+    }
+
     fn read_float<F: Float + FromStr>(&mut self) -> Result<F, Error> {
         let float_str = self.read_str()?;
         float_str
@@ -1248,14 +1533,15 @@ where
             let e = self.reader.read_event_into(&mut self.buf)?;
             match e {
                 Event::Text(e) => result.push_str(
-                    &e.decode()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|_| e.escape_ascii().to_string()),
+                    &e.xml10_content()
+                        .map_err(|err| Error::InvalidXmlEvent(err.to_string()))?,
                 ),
                 Event::GeneralRef(ref e) => result.push_str(&Self::decode_general_ref(e)?),
                 Event::CData(e) => result.push_str(
-                    &String::from_utf8(e.to_vec()).unwrap_or_else(|_| e.escape_ascii().to_string()),
+                    &e.xml10_content()
+                        .map_err(|err| Error::InvalidXmlEvent(err.to_string()))?,
                 ),
+                Event::Comment(_) | Event::PI(_) => {}
                 Event::End(_) => break,
                 e => return Err(Error::InvalidXmlEvent(format!("{e:?}"))),
             }
@@ -1263,14 +1549,17 @@ where
         Ok(result)
     }
 
-    fn read_attrs(attrs: Attributes) -> HashMap<String, String> {
+    fn read_attrs(attrs: Attributes) -> Result<HashMap<String, String>, Error> {
+        let decoder = attrs.decoder();
         attrs
             .filter_map(Result::ok)
-            .map(|a| {
-                (
-                    String::from_utf8_lossy(a.key.into_inner()).to_string(),
-                    String::from_utf8_lossy(&a.value).to_string(),
-                )
+            .map(|attr| {
+                let value =
+                    attr.decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, decoder)?;
+                Ok((
+                    String::from_utf8_lossy(attr.key.into_inner()).into_owned(),
+                    value.into_owned(),
+                ))
             })
             .collect()
     }
