@@ -206,12 +206,10 @@ where
         self.writer
             .write_event(Event::End(BytesEnd::new("outerBoundaryIs")))?;
 
-        if !polygon.inner.is_empty() {
+        for b in &polygon.inner {
             self.writer
                 .write_event(Event::Start(BytesStart::new("innerBoundaryIs")))?;
-            for b in &polygon.inner {
-                self.write_linear_ring(b)?;
-            }
+            self.write_linear_ring(b)?;
             self.writer
                 .write_event(Event::End(BytesEnd::new("innerBoundaryIs")))?;
         }
@@ -1126,6 +1124,36 @@ mod tests {
 -1,2,0</coordinates></LinearRing></outerBoundaryIs></Polygon>"#,
             kml.to_string()
         );
+    }
+
+    #[test]
+    fn test_write_polygon_with_multiple_holes() {
+        let square = |min: f64, max: f64| {
+            LinearRing::from(vec![
+                Coord::new(min, min, None),
+                Coord::new(max, min, None),
+                Coord::new(max, max, None),
+                Coord::new(min, max, None),
+                Coord::new(min, min, None),
+            ])
+        };
+        let (outer, hole_1, hole_2) = (square(0., 10.), square(1., 2.), square(3., 4.));
+        let kml = Kml::Polygon(Polygon::new(
+            outer.clone(),
+            vec![hole_1.clone(), hole_2.clone()],
+        ));
+
+        // An innerBoundaryIs can only hold a single LinearRing
+        assert_eq!(
+            format!(
+                "<Polygon><extrude>0</extrude><tessellate>0</tessellate><altitudeMode>clampToGround</altitudeMode><outerBoundaryIs>{}</outerBoundaryIs><innerBoundaryIs>{}</innerBoundaryIs><innerBoundaryIs>{}</innerBoundaryIs></Polygon>",
+                Kml::LinearRing(outer),
+                Kml::LinearRing(hole_1),
+                Kml::LinearRing(hole_2),
+            ),
+            kml.to_string()
+        );
+        assert_eq!(kml, kml.to_string().parse().unwrap());
     }
 
     #[test]
