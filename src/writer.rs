@@ -6,13 +6,14 @@ use std::marker::PhantomData;
 use std::str;
 use std::str::FromStr;
 
-use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::events::attributes::Attribute;
+use quick_xml::events::{BytesEnd, BytesRef, BytesStart, BytesText, Event};
 
 use crate::errors::Error;
 use crate::types::geom_props::GeomProps;
 use crate::types::{
     Alias, BalloonStyle, Coord, CoordType, Data, Element, Folder, Geometry, Icon, IconStyle, Kml,
-    LabelStyle, LineString, LineStyle, LinearRing, Link, LinkTypeIcon, ListStyle, Location,
+    LabelStyle, LineString, LineStyle, LinearRing, Link, LinkTypeIcon, ListStyle, Location, Model,
     MultiGeometry, Orientation, Pair, Placemark, Point, PolyStyle, Polygon, ResourceMap, Scale,
     SchemaData, SimpleArrayData, SimpleData, Style, StyleMap,
 };
@@ -78,6 +79,7 @@ where
             Kml::LineString(l) => self.write_line_string(l)?,
             Kml::LinearRing(l) => self.write_linear_ring(l)?,
             Kml::Polygon(p) => self.write_polygon(p)?,
+            Kml::Model(m) => self.write_model(m)?,
             Kml::MultiGeometry(g) => self.write_multi_geometry(g)?,
             Kml::Placemark(p) => self.write_placemark(p)?,
             Kml::Style(s) => self.write_style(s)?,
@@ -111,9 +113,9 @@ where
         self.writer.write_event(Event::Start(
             BytesStart::new("Scale").with_attributes(self.hash_map_as_attrs(&scale.attrs)),
         ))?;
-        self.write_text_element("x", &scale.x.to_string())?;
-        self.write_text_element("y", &scale.y.to_string())?;
-        self.write_text_element("z", &scale.z.to_string())?;
+        for (tag, value) in [("x", scale.x), ("y", scale.y), ("z", scale.z)] {
+            self.write_float_element(tag, value)?;
+        }
         Ok(self
             .writer
             .write_event(Event::End(BytesEnd::new("Scale")))?)
@@ -150,7 +152,7 @@ where
         ))?;
         self.write_text_element("longitude", &location.longitude.to_string())?;
         self.write_text_element("latitude", &location.latitude.to_string())?;
-        self.write_text_element("altitude", &location.altitude.to_string())?;
+        self.write_float_element("altitude", location.altitude)?;
         Ok(self
             .writer
             .write_event(Event::End(BytesEnd::new("Location")))?)
@@ -218,6 +220,30 @@ where
             .write_event(Event::End(BytesEnd::new("Polygon")))?)
     }
 
+    fn write_model(&mut self, model: &Model<T>) -> Result<(), Error> {
+        self.writer.write_event(Event::Start(
+            BytesStart::new("Model").with_attributes(self.hash_map_as_attrs(&model.attrs)),
+        ))?;
+        self.write_text_element("altitudeMode", &model.altitude_mode.to_string())?;
+        if let Some(mode) = model.sea_floor_altitude_mode {
+            self.write_text_element("seaFloorAltitudeMode", &mode.to_string())?;
+        }
+        self.write_location(&model.location)?;
+        if let Some(orientation) = &model.orientation {
+            self.write_orientation(orientation)?;
+        }
+        if let Some(scale) = &model.scale {
+            self.write_scale(scale)?;
+        }
+        self.write_link(&model.link)?;
+        if let Some(resource_map) = &model.resource_map {
+            self.write_resource_map(resource_map)?;
+        }
+        Ok(self
+            .writer
+            .write_event(Event::End(BytesEnd::new("Model")))?)
+    }
+
     fn write_multi_geometry(&mut self, multi_geometry: &MultiGeometry<T>) -> Result<(), Error> {
         self.writer.write_event(Event::Start(
             BytesStart::new("MultiGeometry")
@@ -256,15 +282,49 @@ where
             .write_event(Event::End(BytesEnd::new("Placemark")))?)
     }
 
+    fn write_element_text(&mut self, text: &str) -> Result<(), Error> {
+        // Literal carriage returns would be normalized to LF by an XML reader.
+        for (i, fragment) in text.split('\r').enumerate() {
+            if i != 0 {
+                self.writer
+                    .write_event(Event::GeneralRef(BytesRef::new("#13")))?;
+            }
+            self.writer
+                .write_event(Event::Text(BytesText::new(fragment)))?;
+        }
+        Ok(())
+    }
+
+    fn write_mixed_text(&mut self, text: &str, indentation: bool) -> Result<(), Error> {
+        // Keep significant line breaks distinguishable from formatting on reread.
+        if indentation && text.contains('\n') {
+            let escaped = quick_xml::escape::escape(text).replace('\n', "&#10;");
+            self.writer
+                .write_event(Event::Text(BytesText::from_escaped(escaped)))?;
+            Ok(())
+        } else {
+            self.write_element_text(text)
+        }
+    }
+
     fn write_element(&mut self, e: &Element) -> Result<(), Error> {
+        let content = e.content.as_deref().unwrap_or_default();
+        if e.is_text() {
+            return self.write_element_text(content);
+        }
         let start = BytesStart::new(&e.name).with_attributes(self.hash_map_as_attrs(&e.attrs));
         self.writer.write_event(Event::Start(start))?;
-        if let Some(content) = &e.content {
-            self.writer
-                .write_event(Event::Text(BytesText::new(content)))?;
-        }
-        for c in e.children.iter() {
-            self.write_element(c)?;
+        // Empty text events emit no bytes and suppress quick-xml's automatic
+        // indentation, which would otherwise add character data to extensions.
+        let indentation = e.has_only_indentation();
+        self.write_mixed_text(content, indentation)?;
+        for child in &e.children {
+            if child.is_text() {
+                self.write_mixed_text(child.content.as_deref().unwrap_or_default(), indentation)?;
+            } else {
+                self.write_element(child)?;
+                self.write_element_text("")?;
+            }
         }
         Ok(self
             .writer
@@ -294,11 +354,11 @@ where
 
     fn write_style(&mut self, style: &Style) -> Result<(), Error> {
         let attrs = if let Some(id) = &style.id {
-            vec![("id", id.as_ref())]
+            vec![Self::attribute("id", id)]
         } else {
             vec![]
         };
-        let attrs: Vec<(&str, &str)> = attrs
+        let attrs: Vec<_> = attrs
             .into_iter()
             .chain(self.hash_map_as_attrs(&style.attrs))
             .collect();
@@ -330,11 +390,11 @@ where
 
     fn write_style_map(&mut self, style_map: &StyleMap) -> Result<(), Error> {
         let attrs = if let Some(id) = &style_map.id {
-            vec![("id", id.as_ref())]
+            vec![Self::attribute("id", id)]
         } else {
             vec![]
         };
-        let attrs: Vec<(&str, &str)> = attrs
+        let attrs: Vec<_> = attrs
             .into_iter()
             .chain(self.hash_map_as_attrs(&style_map.attrs))
             .collect();
@@ -360,11 +420,11 @@ where
 
     fn write_balloon_style(&mut self, balloon_style: &BalloonStyle) -> Result<(), Error> {
         let attrs = if let Some(id) = &balloon_style.id {
-            vec![("id", id.as_ref())]
+            vec![Self::attribute("id", id)]
         } else {
             vec![]
         };
-        let attrs: Vec<(&str, &str)> = attrs
+        let attrs: Vec<_> = attrs
             .into_iter()
             .chain(self.hash_map_as_attrs(&balloon_style.attrs))
             .collect();
@@ -388,11 +448,11 @@ where
 
     fn write_icon_style(&mut self, icon_style: &IconStyle) -> Result<(), Error> {
         let attrs = if let Some(id) = &icon_style.id {
-            vec![("id", id.as_ref())]
+            vec![Self::attribute("id", id)]
         } else {
             vec![]
         };
-        let attrs: Vec<(&str, &str)> = attrs
+        let attrs: Vec<_> = attrs
             .into_iter()
             .chain(self.hash_map_as_attrs(&icon_style.attrs))
             .collect();
@@ -431,11 +491,11 @@ where
 
     fn write_label_style(&mut self, label_style: &LabelStyle) -> Result<(), Error> {
         let attrs = if let Some(id) = &label_style.id {
-            vec![("id", id.as_ref())]
+            vec![Self::attribute("id", id)]
         } else {
             vec![]
         };
-        let attrs: Vec<(&str, &str)> = attrs
+        let attrs: Vec<_> = attrs
             .into_iter()
             .chain(self.hash_map_as_attrs(&label_style.attrs))
             .collect();
@@ -452,11 +512,11 @@ where
 
     fn write_line_style(&mut self, line_style: &LineStyle) -> Result<(), Error> {
         let attrs = if let Some(id) = &line_style.id {
-            vec![("id", id.as_ref())]
+            vec![Self::attribute("id", id)]
         } else {
             vec![]
         };
-        let attrs: Vec<(&str, &str)> = attrs
+        let attrs: Vec<_> = attrs
             .into_iter()
             .chain(self.hash_map_as_attrs(&line_style.attrs))
             .collect();
@@ -473,11 +533,11 @@ where
 
     fn write_poly_style(&mut self, poly_style: &PolyStyle) -> Result<(), Error> {
         let attrs = if let Some(id) = &poly_style.id {
-            vec![("id", id.as_ref())]
+            vec![Self::attribute("id", id)]
         } else {
             vec![]
         };
-        let attrs: Vec<(&str, &str)> = attrs
+        let attrs: Vec<_> = attrs
             .into_iter()
             .chain(self.hash_map_as_attrs(&poly_style.attrs))
             .collect();
@@ -495,11 +555,11 @@ where
 
     fn write_list_style(&mut self, list_style: &ListStyle) -> Result<(), Error> {
         let attrs = if let Some(id) = &list_style.id {
-            vec![("id", id.as_ref())]
+            vec![Self::attribute("id", id)]
         } else {
             vec![]
         };
-        let attrs: Vec<(&str, &str)> = attrs
+        let attrs: Vec<_> = attrs
             .into_iter()
             .chain(self.hash_map_as_attrs(&list_style.attrs))
             .collect();
@@ -548,12 +608,12 @@ where
         if let Some(refresh_mode) = &link.refresh_mode {
             self.write_text_element("refreshMode", &refresh_mode.to_string())?;
         }
-        self.write_text_element("refreshInterval", &link.refresh_interval.to_string())?;
+        self.write_float_element("refreshInterval", link.refresh_interval)?;
         if let Some(view_refresh_mode) = &link.view_refresh_mode {
             self.write_text_element("viewRefreshMode", &view_refresh_mode.to_string())?;
         }
-        self.write_text_element("viewRefreshTime", &link.view_refresh_time.to_string())?;
-        self.write_text_element("viewBoundScale", &link.view_bound_scale.to_string())?;
+        self.write_float_element("viewRefreshTime", link.view_refresh_time)?;
+        self.write_float_element("viewBoundScale", link.view_bound_scale)?;
         if let Some(view_format) = &link.view_format {
             self.write_text_element("viewFormat", view_format)?;
         }
@@ -673,6 +733,7 @@ where
             Geometry::LineString(l) => self.write_line_string(l),
             Geometry::LinearRing(l) => self.write_linear_ring(l),
             Geometry::Polygon(p) => self.write_polygon(p),
+            Geometry::Model(m) => self.write_model(m),
             Geometry::MultiGeometry(g) => self.write_multi_geometry(g),
             _ => Ok(()),
         }
@@ -712,26 +773,57 @@ where
         Ok(self.writer.write_event(Event::End(BytesEnd::new(tag)))?)
     }
 
+    fn write_float_element<F: num_traits::Float + fmt::Display>(
+        &mut self,
+        tag: &str,
+        value: F,
+    ) -> Result<(), Error> {
+        // XML Schema doubles use uppercase INF, unlike Rust's Display.
+        if value == F::infinity() {
+            self.write_text_element(tag, "INF")
+        } else if value == F::neg_infinity() {
+            self.write_text_element(tag, "-INF")
+        } else {
+            self.write_text_element(tag, &value.to_string())
+        }
+    }
+
     fn write_text_element(&mut self, tag: &str, content: &str) -> Result<(), Error> {
         self.writer
             .write_event(Event::Start(BytesStart::new(tag)))?;
-        self.writer
-            .write_event(Event::Text(BytesText::new(content)))?;
+        self.write_element_text(content)?;
         Ok(self.writer.write_event(Event::End(BytesEnd::new(tag)))?)
     }
 
-    fn hash_map_as_attrs(&self, hash_map: &'a HashMap<String, String>) -> Vec<(&'a str, &'a str)> {
+    fn attribute(key: &'a str, value: &'a str) -> Attribute<'a> {
+        // Literal XML attribute whitespace is normalized to spaces on read.
+        // Escape markup first so user-supplied references remain literal.
+        if value.contains(['\t', '\n', '\r']) {
+            let escaped = quick_xml::escape::escape(value)
+                .replace('\t', "&#9;")
+                .replace('\n', "&#10;")
+                .replace('\r', "&#13;");
+            Attribute {
+                key: quick_xml::name::QName(key.as_bytes()),
+                value: escaped.into_bytes().into(),
+            }
+        } else {
+            Attribute::from((key, value))
+        }
+    }
+
+    fn hash_map_as_attrs(&self, hash_map: &'a HashMap<String, String>) -> Vec<Attribute<'a>> {
         hash_map
             .iter()
-            .map(|(k, v)| (&k[..], &v[..]))
-            .collect::<Vec<(&str, &str)>>()
+            .map(|(k, v)| Self::attribute(k, v))
+            .collect()
     }
 
     fn hash_map_as_attrs_filtered(
         &self,
         hash_map: &'a HashMap<String, String>,
         filter_hash_map: &'a HashMap<String, String>,
-    ) -> Vec<(&'a str, &'a str)> {
+    ) -> Vec<Attribute<'a>> {
         // Filter out select props like id/name so that we include them first in order
         filter_hash_map
             .iter()
@@ -740,8 +832,8 @@ where
                     .iter()
                     .filter(|(k, _)| !filter_hash_map.contains_key(&k.to_string())),
             )
-            .map(|(k, v)| (&k[..], &v[..]))
-            .collect::<Vec<(&str, &str)>>()
+            .map(|(k, v)| Self::attribute(k, v))
+            .collect()
     }
 }
 

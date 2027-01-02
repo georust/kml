@@ -39,3 +39,31 @@ impl fmt::Display for AltitudeMode {
         )
     }
 }
+
+/// `kml:seaFloorAltitudeMode` in KML 2.3, section 9.21.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SeaFloorAltitudeMode {
+    ClampToSeaFloor,
+    RelativeToSeaFloor,
+}
+
+impl FromStr for SeaFloorAltitudeMode {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "clampToSeaFloor" => Ok(Self::ClampToSeaFloor),
+            "relativeToSeaFloor" => Ok(Self::RelativeToSeaFloor),
+            v => Err(Error::InvalidAltitudeMode(v.to_string())),
+        }
+    }
+}
+
+impl fmt::Display for SeaFloorAltitudeMode {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::ClampToSeaFloor => "clampToSeaFloor",
+            Self::RelativeToSeaFloor => "relativeToSeaFloor",
+        })
+    }
+}

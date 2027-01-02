@@ -4,9 +4,9 @@ use std::str::FromStr;
 use crate::errors::Error;
 use crate::types::{
     Alias, BalloonStyle, CoordType, Data, Element, Folder, Icon, IconStyle, LabelStyle, LineString,
-    LineStyle, LinearRing, Link, LinkTypeIcon, ListStyle, Location, MultiGeometry, Orientation,
-    Pair, Placemark, Point, PolyStyle, Polygon, ResourceMap, Scale, SchemaData, SimpleArrayData,
-    SimpleData, Style, StyleMap,
+    LineStyle, LinearRing, Link, LinkTypeIcon, ListStyle, Location, Model, MultiGeometry,
+    Orientation, Pair, Placemark, Point, PolyStyle, Polygon, ResourceMap, Scale, SchemaData,
+    SimpleArrayData, SimpleData, Style, StyleMap,
 };
 
 /// Enum for representing the KML version being parsed
@@ -58,6 +58,7 @@ pub enum Kml<T: CoordType = f64> {
     LineString(LineString<T>),
     LinearRing(LinearRing<T>),
     Polygon(Polygon<T>),
+    Model(Model<T>),
     MultiGeometry(MultiGeometry<T>),
     Placemark(Placemark<T>),
     Document {

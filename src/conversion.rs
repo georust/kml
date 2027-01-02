@@ -1,5 +1,11 @@
 //! Module for converting KML geometry elements to and from `geo-types` primitives
 //!
+//! A KML `Model` refers to an external 3D asset. Collection conversions skip
+//! models and retain the other geometries, including nested collections.
+//! Converting a single `Geometry::Model` to a `geo_types::Geometry` returns an error.
+//! Unsupported geometries such as a manually constructed `Geometry::Element`
+//! propagate a conversion error even inside a document or folder.
+//!
 //! # Example
 //!
 //! ```
@@ -14,7 +20,8 @@ use std::convert::TryFrom;
 
 use crate::errors::Error;
 use crate::types::{
-    Coord, CoordType, Geometry, Kml, LineString, LinearRing, MultiGeometry, Point, Polygon,
+    Coord, CoordType, Folder, Geometry, Kml, KmlDocument, LineString, LinearRing, MultiGeometry,
+    Point, Polygon,
 };
 
 #[allow(deprecated)]
@@ -254,6 +261,7 @@ where
         Ok(geo_types::GeometryCollection(
             val.geometries
                 .into_iter()
+                .filter(|g| !matches!(g, Geometry::Model(_)))
                 .map(geo_types::Geometry::try_from)
                 .collect::<Result<Vec<geo_types::Geometry<T>>, _>>()?,
         ))
@@ -319,12 +327,15 @@ where
 
     fn try_from(k: Kml<T>) -> Result<Vec<geo_types::Geometry<T>>, Self::Error> {
         match k {
-            Kml::KmlDocument(d) => Ok(d
-                .elements
-                .into_iter()
-                .flat_map(Vec::<geo_types::Geometry<T>>::try_from)
-                .flatten()
-                .collect::<Vec<geo_types::Geometry<T>>>()),
+            Kml::KmlDocument(KmlDocument { elements, .. })
+            | Kml::Document { elements, .. }
+            | Kml::Folder(Folder { elements, .. }) => {
+                let mut geometries = Vec::new();
+                for element in elements {
+                    geometries.extend(Self::try_from(element)?);
+                }
+                Ok(geometries)
+            }
             Kml::Point(p) => Ok(vec![
                 geo_types::Geometry::Point(geo_types::Point::from(p));
                 1
@@ -348,22 +359,10 @@ where
                 1
             ]),
             Kml::MultiGeometry(g) => Ok(geo_types::GeometryCollection::try_from(g)?.0),
-            Kml::Placemark(p) => Ok(if let Some(g) = p.geometry {
-                vec![geo_types::Geometry::try_from(g)?; 1]
-            } else {
-                vec![]
+            Kml::Placemark(p) => Ok(match p.geometry {
+                None | Some(Geometry::Model(_)) => vec![],
+                Some(g) => vec![geo_types::Geometry::try_from(g)?],
             }),
-            Kml::Document { elements, .. } => Ok(elements
-                .into_iter()
-                .flat_map(Vec::<geo_types::Geometry<T>>::try_from)
-                .flatten()
-                .collect()),
-            Kml::Folder(f) => Ok(f
-                .elements
-                .into_iter()
-                .flat_map(Vec::<geo_types::Geometry<T>>::try_from)
-                .flatten()
-                .collect()),
             _ => Ok(vec![]),
         }
     }
@@ -422,8 +421,78 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::Folder;
-    use crate::KmlDocument;
+
+    #[test]
+    fn containers_propagate_unsupported_geometry_errors() {
+        let group: Kml = Kml::MultiGeometry(MultiGeometry::new(vec![
+            Geometry::Point(Point::new(1., 2., None)),
+            Geometry::Element(Default::default()),
+        ]));
+        for container in [
+            Kml::KmlDocument(KmlDocument {
+                elements: vec![group.clone()],
+                ..Default::default()
+            }),
+            Kml::Document {
+                attrs: Default::default(),
+                elements: vec![group.clone()],
+            },
+            Kml::Folder(Folder {
+                elements: vec![group],
+                ..Default::default()
+            }),
+        ] {
+            assert!(matches!(
+                geo_types::GeometryCollection::try_from(container),
+                Err(Error::InvalidGeometry(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn mixed_models_preserve_sibling_geometries() {
+        let source = r#"<kml xmlns="http://www.opengis.net/kml/2.2"><Document><Folder>
+            <Placemark><MultiGeometry>
+                <Point><coordinates>1,2</coordinates></Point>
+                <Model><Location/><Link><href>mesh.dae</href></Link></Model>
+                <MultiGeometry>
+                    <Model><Location/><Link><href>other.dae</href></Link></Model>
+                    <LineString><coordinates>3,4 5,6</coordinates></LineString>
+                </MultiGeometry>
+                <Point><coordinates>7,8</coordinates></Point>
+            </MultiGeometry></Placemark>
+        </Folder></Document></kml>"#;
+        let doc: Kml = source.parse().unwrap();
+        use geo_types::{Geometry as Geo, GeometryCollection as Collection};
+        let expected = Collection(vec![Geo::GeometryCollection(Collection(vec![
+            Geo::Point((1., 2.).into()),
+            Geo::GeometryCollection(Collection(vec![Geo::LineString(
+                vec![(3., 4.), (5., 6.)].into(),
+            )])),
+            Geo::Point((7., 8.).into()),
+        ]))]);
+        assert_eq!(Collection::try_from(doc).unwrap(), expected);
+    }
+
+    #[test]
+    fn models_are_not_converted_to_location_points() {
+        let model = "<Model><Location/><Link><href>mesh.dae</href></Link></Model>";
+        for source in [
+            model.to_owned(),
+            format!("<Placemark>{model}</Placemark>"),
+            format!("<MultiGeometry>{model}</MultiGeometry>"),
+        ] {
+            let doc: Kml = source.parse().unwrap();
+            assert!(geo_types::GeometryCollection::try_from(doc)
+                .unwrap()
+                .0
+                .is_empty());
+        }
+        let model: Geometry = Geometry::Model(Box::default());
+        assert!(geo_types::Geometry::try_from(model).is_err());
+        let other: MultiGeometry = MultiGeometry::new(vec![Geometry::Element(Default::default())]);
+        assert!(geo_types::GeometryCollection::try_from(other).is_err());
+    }
 
     #[test]
     fn test_try_from_collection() {
